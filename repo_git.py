@@ -26,6 +26,8 @@ WHAT IS ENFORCED, and nothing else is possible:
     push bot/<T>     only with an OPEN work unit for that repo and ticket
     push release/<K> only for a repo that is a member of that release group
     push <env>       never here. Promotion goes through the fleet's approval, failing closed
+    batch            the coordinator only: pushes a NEW batch/<env>-<stamp> branch of fleet PR
+                     heads merged --no-ff, and opens one PR into <env> (repo_batch.py)
     delete           never, at all
     force            only release/*, only with-lease, because it is rebuilt from base by design
 
@@ -428,7 +430,7 @@ async def remote_op(repo: str, op: str, ref: str = "", profile_slug: str = "",
                     token: str = None, ticket_hint: str = "", base: str = "",
                     title: str = "", body: str = "", draft: bool = False,
                     commits: list = None, verified: str = "", number: int = 0,
-                    reason: str = "") -> tuple:
+                    reason: str = "", numbers: list = None) -> tuple:
     """Validate, perform, and RECORD one remote operation. Returns (ok, payload_or_reason).
 
     Recording happens here, around the whole decision, rather than at each return. A dozen
@@ -436,7 +438,8 @@ async def remote_op(repo: str, op: str, ref: str = "", profile_slug: str = "",
     does not, and the one that forgets is never the boring one.
     """
     ok, payload = await _decide(repo, op, ref, profile_slug, token, ticket_hint,
-                                base, title, body, draft, commits, verified, number, reason)
+                                base, title, body, draft, commits, verified, number, reason,
+                                numbers=numbers)
     if ok:
         why = payload.get("why_allowed") or f"{op} performed"
         await _record(repo, op, ref, "allowed", why, profile_slug)
@@ -453,12 +456,12 @@ async def _decide(repo: str, op: str, ref: str = "", profile_slug: str = "",
                   token: str = None, ticket_hint: str = "", base: str = "",
                   title: str = "", body: str = "", draft: bool = False,
                   commits: list = None, verified: str = "", number: int = 0,
-                  reason: str = "", via_land: bool = False) -> tuple:
+                  reason: str = "", via_land: bool = False, numbers: list = None) -> tuple:
     """The decision itself, with no knowledge of how it gets recorded. `via_land` is set only
     by op=land's own PR call (D15), never from the tool's input."""
-    if op not in ("fetch", "push", "promote", "pr", "land", "close", "update_base"):
-        return False, (f"unknown op {op!r} — expected fetch, push, promote, pr, land, close "
-                       "or update_base")
+    if op not in ("fetch", "push", "promote", "pr", "land", "close", "update_base", "batch"):
+        return False, (f"unknown op {op!r} — expected fetch, push, promote, pr, land, close, "
+                       "update_base or batch")
 
     valid, path, _access, error, _branch = await check_repo_access(
         repo, "read" if op == "fetch" else "push", profile_slug)
@@ -561,6 +564,36 @@ async def _decide(repo: str, op: str, ref: str = "", profile_slug: str = "",
         log.info("repo_git_close", repo=repo, number=number, head=head)
         return True, {"repo": repo, "op": "close", "number": number, "head": head,
                       "why_allowed": f"a fleet PR ({head}), closed with its reason posted"}
+
+    # ---------------------------------------------------------------- batch
+    # Several fleet PRs into one PR for an environment: one merge, one deploy (repo_batch.py).
+    # The coordinator's, like opening a PR, and only when a person asks for it. It pushes only
+    # batch/<env>-<stamp>, a new name each time, and merges nothing into the environment.
+    if op == "batch":
+        env = (ref or "").strip()
+        slug = repo.split("/")[-1]
+        eligible = await _eligible(slug)
+        if eligible != "yes":
+            return False, f"{slug} is not fleet-eligible ({eligible}); nothing is pushed to it"
+        expert = await _registered_expert(slug)
+        if not expert:
+            return False, (f"cannot read which profile is the registered expert for {slug}, so "
+                           "whether you may open this request cannot be decided. Refusing.")
+        if profile_slug and profile_slug == expert:
+            return False, (f"{profile_slug} is the registered expert for {slug}; a batch PR is "
+                           "the coordinator's to open, like any PR.")
+        from .repo_batch import batch                                   # noqa: PLC0415
+        ok, payload = await batch(path, auth, scrub, token, repo, env, numbers or [],
+                                  profile_slug)
+        if ok and isinstance(payload, dict):
+            payload.update({"repo": repo,
+                            "why_allowed": json.dumps({"batch": payload.get("branch"),
+                                                       "pr": (payload.get("pr") or {}).get("url"),
+                                                       "carried": [m["number"] for m in
+                                                                   payload.get("merged") or []]})[:1900]})
+            log.info("repo_git_batch", repo=repo, env=env, branch=payload.get("branch"),
+                     carried=len(payload.get("merged") or []))
+        return ok, payload
 
     # ---------------------------------------------------------------- land
     # Cut bot/<TICKET>-<env> from <env> and cherry-pick the ticket's commits (repo_land.py).
@@ -956,6 +989,12 @@ class RepoGitTool(BaseTool):
             "production: head must be bot/<KEY> and every commit already on staging). "
             "Merging is always a person's.\n"
             "  close number=<PR> reason=<why> — close a PR the fleet opened; never a person's.\n"
+            "  batch ref=<testing|staging> numbers=[PR, ...] — ONLY when a person asks: merge "
+            "those open fleet PRs (heads, --no-ff, in order) into one batch/<env>-<stamp> branch, "
+            "build it, and open ONE PR into the environment: one merge, one deploy. A PR that "
+            "conflicts is left out and named, never resolved. The person merges the batch with a "
+            "MERGE COMMIT; GitHub then marks every carried PR merged and each ticket's landing is "
+            "recorded as usual. Never cherry-pick instead: the originals would stay open.\n"
             "Always refused: pushing environment branches, deleting refs, force-pushing a ticket "
             "branch. A refusal names the rule and what would satisfy it: it is an answer, not "
             "something to route around."
@@ -963,7 +1002,8 @@ class RepoGitTool(BaseTool):
 
     @property
     def short_description(self) -> str:
-        return "Fetch, push, update from production, land on an environment (opens the PR), close"
+        return ("Fetch, push, update from production, land on an environment (opens the PR), "
+                "close, batch several PRs into one")
 
     @property
     def input_schema(self) -> dict:
@@ -973,7 +1013,7 @@ class RepoGitTool(BaseTool):
                 "repo": {"type": "string",
                          "description": "owner/repo, e.g. cenora-llc/cenora-core-data-services"},
                 "op": {"type": "string", "enum": ["fetch", "push", "pr", "land", "close",
-                                                  "update_base"]},
+                                                  "update_base", "batch"]},
                 "ref": {"type": "string",
                         "description": "Branch to push, e.g. bot/CLC-4156. For fetch, the "
                                        "branch to fetch (optional; defaults to all). For "
@@ -990,6 +1030,9 @@ class RepoGitTool(BaseTool):
                            "description": "land / update_base: the ticket, e.g. CLC-4615."},
                 "number": {"type": "integer",
                            "description": "close only: the pull request number."},
+                "numbers": {"type": "array", "items": {"type": "integer"},
+                            "description": "batch only: the open fleet PRs into ref, merged in "
+                                           "this order (2 to 30)."},
                 "reason": {"type": "string",
                            "description": "close only: why, posted on the PR (what replaces "
                                           "it, e.g. 'replaced by #268')."},
@@ -1012,7 +1055,8 @@ class RepoGitTool(BaseTool):
     async def execute(self, repo: str, op: str, ref: str = "", base: str = "",
                       title: str = "", body: str = "", draft: bool = False,
                       ticket: str = "", commits: list = None, verified: str = "",
-                      number: int = 0, reason: str = "", **kwargs) -> ToolResult:
+                      number: int = 0, reason: str = "", numbers: list = None,
+                      **kwargs) -> ToolResult:
         # `pr` WAS IMPLEMENTED HERE AND NOT EXPOSED, which cost CLC-4555 an afternoon. The
         # expert was told to open a pull request, had no way to, said so correctly, and
         # blocked. remote_op has handled pr since 2026-11-07 — the header above explains why
@@ -1024,5 +1068,5 @@ class RepoGitTool(BaseTool):
                                       token=self.get_credential("GITHUB_TOKEN"),
                                       ticket_hint=ticket, base=base, title=title, body=body,
                                       draft=bool(draft), commits=commits, verified=verified,
-                                      number=number, reason=reason)
+                                      number=number, reason=reason, numbers=numbers)
         return ToolResult.ok(payload) if ok else ToolResult.fail(payload)
