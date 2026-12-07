@@ -52,6 +52,16 @@ import urllib.request
 import structlog
 
 from ..base import BaseTool, ToolResult
+
+# Jira's GitHub automation transitions EVERY CLC key in a merged PR's title or body. 12-07: #271
+# (CLC-4699 into testing) quoted CLC-4755 and moved it PROD-DEPLOY -> PROD-QA with no code on
+# production. Other tickets are written "CLC 4755"; only the PR's own key stays a key.
+_KEY_RE = re.compile(r"\b(CLC)-(\d+)\b", re.I)
+
+
+def _defuse_keys(text: str, own: str = "") -> str:
+    return _KEY_RE.sub(lambda m: m.group(0) if own and m.group(0).upper() == own
+                       else f"{m.group(1)} {m.group(2)}", text or "")
 from ..registry import register_tool
 from .base import git_run, check_repo_access, git_env, sanitize_stderr
 
@@ -809,12 +819,13 @@ async def _decide(repo: str, op: str, ref: str = "", profile_slug: str = "",
             _t, _b = await _fleet_pr_text(repo, ref)
             title = title or _t
             body = body or _b
+        own_key = (ticket_hint or bot_ticket(ref)[0] or "").strip().upper()
         payload = {
-            "title": (title or f"{ticket_hint or ref}: {ref}")[:250],
+            "title": _defuse_keys((title or f"{ticket_hint or ref}: {ref}")[:250], own_key),
             "head": ref,
             "base": base,
-            "body": (body or "Opened by the repo expert gate. Merging is a human "
-                             "decision.")[:60000],
+            "body": _defuse_keys((body or "Opened by the repo expert gate. Merging is a human "
+                                          "decision.")[:60000], own_key),
             "draft": bool(draft),
         }
         try:

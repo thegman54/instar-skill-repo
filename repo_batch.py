@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 
 from .base import git_env, git_identity, git_run
 from .repo_land import ENVS, _blob, _git, _verify_in_runner
+from .repo_git import _defuse_keys
 
 BATCH_PREFIX = "batch/"
 MIN_PRS = 2
@@ -200,8 +201,10 @@ async def batch(path: str, auth: str, scrub, token: str, repo: str, env: str, nu
     title = f"Batch into {env}: " + ", ".join(f"#{p['number']}" for p in merged)
     try:
         created = gh(f"https://api.github.com/repos/{repo}/pulls",
-                     {"title": title[:250], "head": branch, "base": env,
-                      "body": "\n".join(lines)[:60000]}, "POST")
+                     # No ticket keys in a batch: a key in a merged PR moves that ticket in
+                     # Jira (repo_git._defuse_keys).
+                     {"title": _defuse_keys(title[:250]), "head": branch, "base": env,
+                      "body": _defuse_keys("\n".join(lines)[:60000])}, "POST")
     except urllib.error.HTTPError as err:
         detail = ""
         try:
