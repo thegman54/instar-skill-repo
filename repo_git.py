@@ -617,6 +617,26 @@ async def _decide(repo: str, op: str, ref: str = "", profile_slug: str = "",
         allowed, why = await may_push(repo, f"bot/{ticket}")
         if not allowed:
             return False, why
+        # Alex's rule: the env never merges into the branch. update_base runs only on his
+        # one-time approval for this ticket (fleet_update_base_approval, migration 107);
+        # running it consumes the approval. 2026-12-08, after CLC-4590.
+        from ...db import get_pool                                      # noqa: PLC0415
+        pool = get_pool()
+        if not pool:
+            return False, "update_base refused: cannot check Alex's approval (no database)"
+        async with pool.acquire() as conn:
+            approval = await conn.fetchval(
+                """UPDATE fleet_update_base_approval SET used_at = now(), used_by = $2
+                    WHERE id = (SELECT id FROM fleet_update_base_approval
+                                 WHERE upper(ticket) = $1 AND used_at IS NULL
+                                 ORDER BY approved_at LIMIT 1)
+                RETURNING id""", ticket, profile_slug or "")
+        if not approval:
+            return False, (f"update_base refused for {ticket}: it merges production INTO the ticket "
+                           "branch, which Alex allows only case by case. A follow-up is a new commit "
+                           "on bot/<TICKET>, and land carries only the commits you name. If you "
+                           "really need production in the branch, ask with fleet_escalate and say "
+                           "why; Alex's approval is recorded for this ticket, then run it once.")
         from .repo_land import update_base                              # noqa: PLC0415
         ok, payload = await update_base(path, auth, scrub, ticket, repo, profile_slug)
         if ok and isinstance(payload, dict):
@@ -986,7 +1006,7 @@ class RepoGitTool(BaseTool):
             "  fetch — always.\n"
             "  push ref=bot/<TICKET> — needs an OPEN work unit for this repo and ticket. Never "
             "rebase or force-push it once it has landed anywhere.\n"
-            "  update_base ticket=<KEY> — bring bot/<KEY> up to date by MERGING production into "
+            "  update_base ticket=<KEY> — REFUSED unless Alex approved it for <KEY> (one-time). Brings bot/<KEY> up to date by MERGING production into "
             "it (never rebase). A conflict stops and names the files and commits: escalate.\n"
             "  land ref=<testing|staging> ticket=<KEY> — deliver the ticket to that environment "
             "AND open its PR (with the landing record in the body). The repo's policy decides "
