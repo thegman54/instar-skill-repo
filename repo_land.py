@@ -531,6 +531,11 @@ async def land(path: str, auth: str, scrub, env: str, ticket: str, commits: list
     d = drift(path, env, prod)
     if mode == "auto":
         mode = "merge" if d == 0 else "own_commits"
+    # Commits named by the caller are carried as named. CLC-4555 12-08: round 2's one commit
+    # cherry-picked clean onto testing, but drift was 0, so land merged the whole branch, whose
+    # round-1 commits had reached testing as cherry-picks, and stopped on other people's hunks.
+    if commits:
+        mode = "own_commits"
     why = {"policy": {k: v for k, v in (policy or {}).items() if k != "owners"},
            "policy_problems": problems, "drift": d, "prod_branch": prod, "chosen": mode}
     if mode == "merge":
